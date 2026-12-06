@@ -94,7 +94,9 @@
   .ev .t { color:var(--muted); font-variant-numeric:tabular-nums; }
   .ev .ty { color:var(--accent); font-family:ui-monospace,monospace; font-size:11px; word-break:break-all; }
   .ev.ev-drill_failed .msg, .ev.ev-late_ack_ignored .msg { color:#fca5a5; }
+  .ev.ev-shutdown_command_suppressed .msg { color:#fcd34d; }
   .ev.ev-drill_succeeded .msg { color:#86efac; }
+  .cutoff-note { color:#fcd34d; font-size:11px; }
   .volfile { margin-bottom:12px; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
   .volfile .vh { background:var(--panel2); padding:9px 12px; font-size:12.5px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;}
   .volfile pre { margin:0; padding:10px 12px; max-height:260px; overflow:auto; font-size:11.5px;
@@ -155,6 +157,8 @@
         <button onclick="runScenario('normal')"><b>✅ 正常停机</b><span>双主机落盘+回执 → 存储确认，UPS 内成功</span></button>
         <button onclick="runScenario('lost-contact')"><b>📵 失联超时</b><span>h2 失联，h1 照常收尾；UPS 耗尽判失败并列设备；迟到回执不改判</span></button>
         <button onclick="runScenario('storage-timeout')"><b>⏱️ 存储超时</b><span>主机全确认，存储回执慢于 UPS → 仅存储未确认</span></button>
+        <button onclick="runScenario('slow-flush')"><b>🐢 慢落盘越限（修复回归）</b><span>h1 落盘 1.8s 越过 UPS 1.2s：失败后停发 h1 指令，状态冻结 draining，日志仍落盘可查</span></button>
+        <button onclick="runStallScenario()"><b>🧊 卡顿后迟到回执（修复回归）</b><span>注入 0.9s 事件循环卡顿越过截止：查询即判失败，存储回执只记迟到，不触发成功</span></button>
       </div>
     </div>
 
@@ -307,6 +311,45 @@ async function runScenario(name) {
   } catch (e) { alert('场景启动失败：' + e.message); }
 }
 
+async function postJson(path, body) {
+  return api(path, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body || {})
+  });
+}
+
+async function runStallScenario() {
+  // 与 scripts/api_drill.py 的 stall-receipt 同构：短时序 + 服务端同步卡顿注入。
+  try {
+    const cfg = {
+      flush_delay_seconds: 0.02,
+      shutdown_ack_delay_seconds: 0.05,
+      storage_ack_delay_seconds: 0.7,
+      ups_remaining_seconds: 0.9,
+      late_ack_delay_seconds: 0.2,
+      hosts: {}
+    };
+    const d = await postJson('/api/drills', cfg);
+    currentId = d.id; seenEvents = 0; lastPhase = null;
+    document.getElementById('drillId').textContent = d.id;
+    document.getElementById('cfgFlush').value = cfg.flush_delay_seconds;
+    document.getElementById('cfgAck').value = cfg.shutdown_ack_delay_seconds;
+    document.getElementById('cfgStorageAck').value = cfg.storage_ack_delay_seconds;
+    document.getElementById('cfgUps').value = cfg.ups_remaining_seconds;
+    document.getElementById('cfgLostH1').checked = false;
+    document.getElementById('cfgLostH2').checked = false;
+    await postJson(`/api/drills/${d.id}/hosts/h1/logs`, {message:'卡顿回归 H1：快速落盘', level:'INFO'});
+    await postJson(`/api/drills/${d.id}/hosts/h2/logs`, {message:'卡顿回归 H2：快速落盘', level:'INFO'});
+    await postJson(`/api/drills/${d.id}/power-outage`);
+    await refresh();
+    // 等双主机确认、存储指令下发（约 t+0.08s），再注入 0.9s 同步卡顿。
+    await new Promise(r => setTimeout(r, 250));
+    await postJson(`/api/drills/${d.id}/simulate-stall`, {seconds: 0.9});
+    await refreshVolume();
+    await refresh();
+  } catch (e) { alert('卡顿场景启动失败：' + e.message); await refresh(); }
+}
+
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
 function phaseLabel(p) { return {ready:'● 待机（市电正常）', outage:'⚡ 断电演练进行中', succeeded:'✅ 演练成功', failed:'❌ 演练失败'}[p] || p; }
@@ -326,10 +369,14 @@ function renderHost(h) {
   const badge = document.getElementById('badge-' + h.id);
   badge.className = 'badge ' + hostBadgeClass(h.phase, h.unreachable);
   badge.textContent = hostBadgeText(h);
+  const cutoffNote = h.state_basis === 'cutoff_at_ups_deadline'
+    ? `<br><span class="cutoff-note">⏱ 设备状态以 UPS 截止时为准（cutoff_phase=${esc(h.cutoff_phase || h.phase)}），滞后回执/协程不再改写</span>`
+    : '';
   document.getElementById('meta-' + h.id).innerHTML =
     `落盘延迟 ${h.flush_delay_seconds}s/条 · 回执延迟 ${h.ack_delay_seconds}s · ` +
     `已受理 ${h.accepted_log_count} / 已落盘 ${h.persisted_log_count}` +
-    (h.confirmed_elapsed_seconds != null ? ` · 确认于 t+${h.confirmed_elapsed_seconds}s` : '');
+    (h.confirmed_elapsed_seconds != null ? ` · 确认于 t+${h.confirmed_elapsed_seconds}s` : '') +
+    cutoffNote;
   const box = document.getElementById('logs-' + h.id);
   if (!h.logs.length) { box.innerHTML = '<div class="empty">暂无日志</div>'; return; }
   box.innerHTML = h.logs.slice().reverse().map(r => `
@@ -373,7 +420,10 @@ function render(d) {
     `回执延迟 ${st.ack_delay_seconds}s` +
     (st.command_elapsed_seconds != null ? ` · 指令下发于 t+${st.command_elapsed_seconds}s` : '') +
     (st.confirmed_elapsed_seconds != null ? ` · 确认于 t+${st.confirmed_elapsed_seconds}s` : '') +
-    ` ｜ 当前状态：<b>${esc(st.phase)}</b>`;
+    ` ｜ 当前状态：<b>${esc(st.phase)}</b>` +
+    (st.state_basis === 'cutoff_at_ups_deadline'
+      ? `<br><span class="cutoff-note">⏱ 状态以 UPS 截止时为准（cutoff_phase=${esc(st.cutoff_phase || st.phase)}）；到期后回执只记入迟到记录</span>`
+      : '');
 
   // 终判横幅
   const v = document.getElementById('verdict');
@@ -382,12 +432,14 @@ function render(d) {
     v.innerHTML = `<h2>🎉 演练成功</h2><div>两台日志主机与共享存储均在 UPS 供电耗尽前确认关机。</div>`;
   } else if (d.phase === 'failed') {
     v.className = 'verdict show bad';
+    const cut = d.cutoff || {};
     v.innerHTML = `<h2>❌ 演练失败：UPS 供电耗尽仍有设备未确认关机</h2>
-      <div class="muted">原因 ${esc(d.failure_reason || 'ups_exhausted')}；此后不再下发停机指令。</div>
+      <div class="muted">原因 ${esc(d.failure_reason || 'ups_exhausted')}；截止 t+${cut.deadline_elapsed_seconds ?? d.config.ups_remaining_seconds}s` +
+        `（终判来源 ${esc(d.finalized_by || 'watchdog')}）；电耗尽即停发所有主机/存储停机指令，设备状态以截止时为准。</div>
       <div class="chips">${d.unconfirmed_devices.map(u =>
-        `<span class="chipdev">${esc(u.name)}（${esc(u.kind)} · ${esc(u.state)}）<br><span class="muted">${esc(u.detail)}</span></span>`).join('')}</div>
-      ${d.late_receipts.length ? `<div class="late">📥 终判后收到 ${d.late_receipts.length} 条迟到回执，已登记但不改判：
-        <div class="chips">${d.late_receipts.map(r => `<span class="pill" style="color:#fcd34d;border-color:#92400e">${esc(r.device_name)} · ${esc(r.source)}</span>`).join('')}</div></div>` : ''}`;
+        `<span class="chipdev">${esc(u.name)}（${esc(u.kind)} · 截止状态 ${esc(u.cutoff_state || u.state)}）<br><span class="muted">${esc(u.detail)}</span></span>`).join('')}</div>
+      ${d.late_receipts.length ? `<div class="late">📥 到期及以后送达 ${d.late_receipts.length} 条回执，仅记入迟到记录、不改判：
+        <div class="chips">${d.late_receipts.map(r => `<span class="pill" style="color:#fcd34d;border-color:#92400e">${esc(r.device_name)} · ${esc(r.source)}${r.late_by_seconds != null ? ` · 晚截止 ${r.late_by_seconds}s` : ''}</span>`).join('')}</div></div>` : ''}`;
   } else { v.className = 'verdict'; v.innerHTML = ''; }
 
   // 事件增量渲染

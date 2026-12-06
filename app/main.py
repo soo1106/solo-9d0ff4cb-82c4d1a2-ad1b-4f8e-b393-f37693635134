@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
 from .engine import ApiError, DrillManager
-from .schemas import DrillConfigIn, LogIn
+from .schemas import DrillConfigIn, LogIn, StallIn
 from .volume import VolumeStore
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -85,6 +86,23 @@ SCENARIO_PRESETS: dict[str, dict[str, Any]] = {
         "logs": {
             "h1": [("INFO", "主机 h1 日志 E-001：快速收尾一条")],
             "h2": [("INFO", "主机 h2 日志 E-001：快速收尾一条")],
+        },
+    },
+    "slow-flush": {
+        "description": "慢落盘越限：h1 单条日志落盘需 1.8s，超过 UPS 1.2s 截止；"
+        "截止时 h1 仍在落盘、双主机闸门未开、存储指令不下发；判失败并列 h1+storage；"
+        "h1 日志随后真实落盘可查，但 h1 关机指令被截止守卫停发（修复点回归场景）。",
+        "config": {
+            "flush_delay_seconds": 0.05,
+            "shutdown_ack_delay_seconds": 0.1,
+            "storage_ack_delay_seconds": 0.1,
+            "ups_remaining_seconds": 1.2,
+            "late_ack_delay_seconds": 0.5,
+            "hosts": {"h1": {"flush_delay_seconds": 1.8}},
+        },
+        "logs": {
+            "h1": [("WARN", "慢落盘 F-001：磁盘 IO 卡顿，收尾日志写入耗时超过供电窗口")],
+            "h2": [("INFO", "慢落盘 F-002：h2 独立快速落盘并确认关机")],
         },
     },
 }
@@ -194,6 +212,28 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
         drill = manager.get(drill_id)
         await manager.trigger_outage(drill)
         return manager.drill_dict(drill)
+
+    @app.post(
+        "/api/drills/{drill_id}/simulate-stall",
+        tags=["drills"],
+        summary="故障注入：同步阻塞事件循环 N 秒，模拟服务短暂卡顿",
+    )
+    async def simulate_stall(
+        drill_id: str, payload: StallIn | None = Body(default=None)
+    ) -> dict[str, Any]:
+        drill = manager.get(drill_id)
+        seconds = (payload or StallIn()).seconds
+        # 故意在事件循环线程内同步睡眠：阻塞期间该循环上的 asyncio 定时器
+        # 与全部后台协程都得不到调度。恢复后“已过截止的回执回调”与看门狗
+        # 回调按定时器顺序竞态——引擎以单调截止时刻为唯一裁决线来消除误判。
+        time.sleep(seconds)
+        return {
+            "injected": True,
+            "stall_seconds": seconds,
+            "drill_id": drill_id,
+            "message": f"事件循环已同步阻塞 {seconds:g}s；卡顿期间到期的回执按截止规则处理。",
+            "after": manager.drill_dict(drill),
+        }
 
     # ------------------------------------------------------------- 共享卷
 

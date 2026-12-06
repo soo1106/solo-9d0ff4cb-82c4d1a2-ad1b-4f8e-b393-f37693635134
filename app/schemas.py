@@ -75,3 +75,16 @@ class LogIn(BaseModel):
 
     message: str = Field(min_length=1, max_length=4000, description="日志正文。")
     level: LogLevel = Field(default="INFO", description="日志级别。")
+
+
+class StallIn(BaseModel):
+    """服务卡顿故障注入参数（仅演练/自测使用）。
+
+    接口会在事件循环线程内同步睡眠指定秒数，期间该循环上的全部 asyncio
+    定时器与后台协程都无法调度，用于复现“短暂卡顿越过 UPS 截止点后，
+    迟到回执与超时裁决发生竞争”的情形。
+    """
+
+    seconds: float = Field(
+        default=0.9, ge=0, le=10, description="同步阻塞事件循环的秒数（0–10）。"
+    )
